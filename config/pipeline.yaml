@@ -1,0 +1,319 @@
+# EchoBridge Configuration
+# Joseph Quansah Kotei
+# Real-time Bidirectional Translation Pipeline
+
+app:
+  name: "EchoBridge"
+  version: "0.1.0"
+  environment: "development"  # development | staging | production
+  debug: false
+
+# ============================================================================
+# LATENCY BUDGETS (Milliseconds)
+# Total target: <300ms for natural conversation feel
+# ============================================================================
+latency:
+  targets:
+    total_e2e_ms: 250           # End-to-end budget
+    audio_capture_ms: 10        # Microphone buffer
+    vad_processing_ms: 30       # Voice detection window
+    stt_processing_ms: 100      # Speech-to-text (GPU)
+    translation_ms: 50          # NMT processing
+    tts_processing_ms: 80       # Text-to-speech synthesis
+    network_roundtrip_ms: 40    # 4G/5G mobile latency
+    
+  # Buffer strategy: "drop" (real-time priority) | "buffer" (quality priority)
+  backpressure_strategy: "drop"
+  
+  # Jitter buffer for mobile networks (milliseconds)
+  jitter_buffer_ms: 60
+
+# ============================================================================
+# AUDIO PROCESSING
+# ============================================================================
+audio:
+  sample_rate: 16000           # 16kHz optimal for STT/TTS
+  channels: 1                  # Mono for speech
+  bit_depth: 16                # PCM 16-bit
+  frame_duration_ms: 20        # 20ms frames (industry standard)
+  
+  # Input buffering
+  input:
+    buffer_size_ms: 100        # Collect 100ms before processing
+    pre_buffer_ms: 50          # Lookahead for VAD
+    noise_suppression: true    # RNNoise or similar
+  
+  # Output buffering  
+  output:
+    buffer_size_ms: 200        # Playback buffer to prevent underruns
+    fade_in_ms: 5              # Smooth audio start
+    fade_out_ms: 10            # Smooth audio end
+    
+  # Codec for mobile transmission (bandwidth optimization)
+  codec:
+    type: "opus"               # opus | pcm | speex
+    bitrate: 24000             # 24kbps for speech (opus)
+    complexity: 5              # 0-10 (CPU vs quality tradeoff)
+    frame_size: 960            # 60ms @ 16kHz
+
+# ============================================================================
+# STREAM PROCESSING (Akka Streams Semantics)
+# ============================================================================
+streams:
+  # Parallelism levels for each stage (backpressure handling)
+  parallelism:
+    stt: 4                     # Parallel STT workers
+    translation: 3             # Parallel translation workers  
+    tts: 2                     # Parallel TTS workers
+    websocket_send: 2          # Parallel network writers
+    
+  # Buffer sizes for each stage (items)
+  buffers:
+    stt_buffer: 10             # Max pending STT requests
+    translation_buffer: 8      # Max pending translations
+    tts_buffer: 6              # Max pending TTS requests
+    websocket_buffer: 20       # Max pending outgoing messages
+    
+  # Materialization settings
+  materializer:
+    initial_input_buffer_size: 4
+    max_input_buffer_size: 16
+    dispatcher: "asyncio"      # asyncio | thread-pool | process-pool
+    
+  # Supervision strategy for failed stages
+  supervision:
+    strategy: "resume"         # resume | stop | restart
+    max_restarts: 3
+    within_time_range_ms: 5000
+
+# ============================================================================
+# VOICE ACTIVITY DETECTION (VAD)
+# ============================================================================
+vad:
+  enabled: true
+  engine: "silero"             # silero | webrtc | aggressive
+  
+  # Speech detection thresholds
+  threshold:
+    speech_prob: 0.5           # Probability threshold (0.0-1.0)
+    min_speech_duration_ms: 250  # Minimum speech to process
+    max_speech_duration_s: 10    # Force split after 10s
+    silence_timeout_ms: 500      # End utterance after silence
+  
+  # WebRTC VAD specific (if using webrtc)
+  webrtc_aggressiveness: 2     # 0-3 (higher = more aggressive filtering)
+  
+  # Pre-processing
+  pre_emphasis: 0.97           # High-pass filter coefficient
+    noise_gate_db: -40           # Gate level for silence
+
+# ============================================================================
+# SPEECH-TO-TEXT (STT)
+# ============================================================================
+stt:
+  engine: "faster_whisper"     # faster_whisper | whisper | azure | google
+  
+  # Local Whisper settings
+  faster_whisper:
+    model_size: "base"         # tiny | base | small | medium | large
+    device: "auto"             # auto | cpu | cuda
+    compute_type: "int8"       # int8 | int8_float16 | float16 | float32
+    beam_size: 5               # Beam search width
+    best_of: 5                 # Number of candidates
+    patience: 1.0              # Beam search patience
+    condition_on_previous: false  # Faster processing, less context
+    vad_filter: true           # Use VAD to remove silence
+    vad_parameters:
+      threshold: 0.5
+      min_speech_duration_ms: 250
+      max_speech_duration_s: 5
+      
+  # Real-time optimization
+  streaming:
+    chunk_length_s: 1.0        # Process 1-second chunks
+    stride_length_s: 0.5       # 50% overlap for continuity
+
+# ============================================================================
+# TRANSLATION ENGINE
+# ============================================================================
+translation:
+  engine: "local"              # local | deepl | google | azure
+  
+  # Local Argos Translate settings
+  local:
+    model_cache_size: 5        # Number of language pairs to keep in memory
+    download_models: true      # Auto-download missing language pairs
+    
+  # Cloud API fallback settings
+  cloud:
+    provider: "deepl"
+    timeout_ms: 2000
+    retry_attempts: 2
+    fallback_enabled: true
+    
+  # Language mappings
+  language_pairs:
+    - source: "en"
+      target: "es"
+      model_code: "en_es"
+    - source: "es" 
+      target: "en"
+      model_code: "es_en"
+    - source: "en"
+      target: "fr"
+      model_code: "en_fr"
+    - source: "fr"
+      target: "en"
+      model_code: "fr_en"
+      
+  # Optimization
+  batch_translation: false     # true for higher throughput, false for lower latency
+  max_batch_size: 1            # Items per batch (1 = no batching for real-time)
+
+# ============================================================================
+# TEXT-TO-SPEECH (TTS)
+# ============================================================================
+tts:
+  engine: "piper"              # piper | coqui | azure | google | espeak
+  
+  # Piper TTS settings (recommended for low latency)
+  piper:
+    model_path: "models/"
+    default_voice: "en_US-lessac-medium.onnx"
+    length_scale: 1.0          # Speed (1.0 = normal, 1.2 = faster)
+    noise_scale: 0.667         # Voice variance
+    noise_w: 0.8               # Phoneme variance
+    speaker_id: null           # For multi-speaker models
+    sentence_silence_ms: 0     # No padding between sentences (low latency)
+    
+  # Audio output format
+  output:
+    sample_rate: 22050         # Piper native rate
+    target_sample_rate: 16000  # Downsample for transmission
+    volume_normalize: true     # Auto-gain control
+    
+  # Streaming configuration
+  streaming:
+    chunk_size_ms: 50          # Send audio in 50ms chunks for low latency
+    pre_buffer_ms: 100         # Buffer before playback
+
+# ============================================================================
+# NETWORK & TRANSPORT
+# ============================================================================
+network:
+  websocket:
+    host: "0.0.0.0"
+    port: 8000
+    ping_interval_s: 20        # Keep-alive ping
+    ping_timeout_s: 10         # Connection timeout
+    max_size_bytes: 1048576    # 1MB max message
+    compression: null          # null | deflate | permessage-deflate
+    
+  grpc:
+    enabled: false             # Connect to Akka Cluster
+    host: "localhost"
+    port: 8080
+    secure: false              # TLS enabled
+    keepalive_time_ms: 10000
+    keepalive_timeout_ms: 5000
+    max_message_length_mb: 50
+    
+  mobile:
+    # Adaptive bitrate for cellular
+    adaptive_bitrate: true
+    min_bitrate: 16000         # 16kbps minimum
+    max_bitrate: 32000         # 32kbps maximum
+    congestion_control: true   # Reduce quality on poor connection
+
+# ============================================================================
+# PERFORMANCE & MONITORING
+# ============================================================================
+performance:
+  profiling:
+    enabled: true
+    log_interval_s: 30         # Log metrics every 30 seconds
+    metrics:
+      - "latency_p50"
+      - "latency_p99"
+      - "throughput_chunks_per_sec"
+      - "buffer_occupancy"
+      - "drop_rate"
+      
+  # Circuit breaker for external services
+  circuit_breaker:
+    failure_threshold: 5       # Open after 5 failures
+    recovery_timeout_ms: 10000 # Try again after 10s
+    half_open_max_calls: 3     # Test with 3 calls
+    
+  # Resource limits
+  limits:
+    max_concurrent_sessions: 100
+    max_memory_mb: 2048        # Soft memory limit
+    max_cpu_percent: 80        # Throttle if CPU > 80%
+
+# ============================================================================
+# LOGGING
+# ============================================================================
+logging:
+  level: "INFO"                # DEBUG | INFO | WARNING | ERROR
+  format: "json"               # json | text
+  outputs:
+    - type: "console"
+    - type: "file"
+      path: "logs/echobridge.log"
+      rotation: "1 day"
+      retention: "7 days"
+      
+  # Structured logging fields
+  fields:
+    - timestamp
+    - level
+    - service
+    - session_id
+    - latency_ms
+    - component
+
+# ============================================================================
+# SECURITY
+# ============================================================================
+security:
+  # Rate limiting per session
+  rate_limit:
+    max_messages_per_sec: 50
+    burst_size: 10
+    
+  # Audio validation
+  validation:
+    max_chunk_size_bytes: 32000  # 1s @ 16kHz 16-bit
+    min_chunk_size_bytes: 640    # 20ms minimum
+    reject_silence: false        # Reject silent audio chunks
+    
+  # CORS (for web clients)
+  cors:
+    allowed_origins: ["*"]       # Restrict in production
+    allowed_methods: ["GET", "POST", "OPTIONS"]
+    allowed_headers: ["*"]
+
+# ============================================================================
+# DEVELOPMENT & DEBUGGING
+# ============================================================================
+development:
+  # Mock services for testing without GPU/Models
+  mock_services:
+    stt: false                 # Return fake transcription
+    translation: false         # Return fake translation
+    tts: false                 # Return sine wave audio
+    
+  # Recording for debugging
+  recording:
+    enabled: false
+    path: "recordings/"
+    record_input: true         # Record raw microphone input
+    record_output: true        # Record synthesized output
+    format: "wav"
+    
+  # Simulation
+  simulation:
+    network_latency_ms: 0      # Add artificial delay
+    packet_loss_percent: 0     # Simulate packet loss
+    jitter_ms: 0               # Simulate network jitter
